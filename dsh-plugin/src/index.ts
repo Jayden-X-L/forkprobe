@@ -16,6 +16,7 @@ export const inject = ['tools', 'subagents']
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const TOOL_NAMES = ['forkprobe_compare', 'forkprobe_resume']
+const CANDIDATE_PRESET = 'forkprobe-text-candidate'
 
 export interface Config {
   provider: string
@@ -77,7 +78,7 @@ function resolveWorkspaceFile(workspace: string, requested: string | undefined, 
   return candidate
 }
 
-function textFromBlocks(blocks: ContentBlock[]): string {
+function textFromBlocks(blocks: readonly ContentBlock[]): string {
   return blocks
     .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
     .map(block => block.text)
@@ -134,6 +135,7 @@ async function runProcess(
   cwd: string,
   signal: AbortSignal,
 ): Promise<string> {
+  signal.throwIfAborted()
   return new Promise((resolvePromise, reject) => {
     const child = spawn(command, args, {
       cwd,
@@ -163,30 +165,83 @@ async function runProcess(
   })
 }
 
-async function startSubagent(
+interface ActivationRequest {
+  parent: Agent
+  prompt: ContentBlock[]
+  agentPreset: string
+  maxDepth?: number
+}
+
+interface ActivationOptions {
+  provider: string
+  label: string
+  signal: AbortSignal
+  delivery: 'caller'
+}
+
+interface ManagedSubagents {
+  startActivation?(options: ActivationOptions & (ActivationRequest | { request: ActivationRequest })): Promise<Pick<SubagentRun, 'result' | 'dispose'>>
+  waitForTreeWork?: unknown
+}
+
+interface AgentPresets {
+  register(definition: {
+    id: string
+    name: string
+    description: string
+    plugins: { name: string }[]
+  }): Promise<() => Promise<void>>
+}
+
+function subagentLauncher(
   ctx: Context,
   config: Config,
   parent: Agent,
+): (prompt: string, label: string, signal: AbortSignal) => Promise<Pick<SubagentRun, 'result' | 'dispose'>> {
+  const subagents = ctx.subagents
+  const provider = subagents.getProvider(config.provider)
+  if (!provider) throw new Error(`ForkProbe subagent provider "${config.provider}" is not available`)
+  const depth = provider.capabilities.depthLimit ? { maxDepth: config.maxDepth } : {}
+  const managed = subagents as unknown as ManagedSubagents
+  const startActivation = managed.startActivation?.bind(managed)
+  if (startActivation) {
+    if (!('agentPreset' in provider.capabilities) || provider.capabilities.agentPreset !== true || provider.inheritsParentContext) {
+      throw new Error(`ForkProbe subagent provider "${config.provider}" must support independent Agent Presets`)
+    }
+    if (!ctx.get('agentPresets')) {
+      throw new Error('ForkProbe native text comparison requires the Agent Presets service on this DSH version. Use the web profile or the headless Skill workflow.')
+    }
+    return (prompt, label, signal) => {
+      const request: ActivationRequest = { parent, prompt: [{ type: 'text', text: prompt }], agentPreset: CANDIDATE_PRESET, ...depth }
+      const options: ActivationOptions = { provider: config.provider, label, signal, delivery: 'caller' }
+      // DSH 0.2.2-rc.2 flattened the request alongside the waitForTreeWork change.
+      return startActivation(typeof managed.waitForTreeWork === 'function'
+        ? { ...options, ...request }
+        : { ...options, request })
+    }
+  }
+  if (typeof subagents.start !== 'function' || !provider.capabilities.toolFilter) {
+    throw new Error(`ForkProbe subagent provider "${config.provider}" must support tool filtering`)
+  }
+  return (prompt, label, signal) => subagents.start(config.provider, {
+    parent, prompt: [{ type: 'text', text: prompt }], label, signal, toolFilter: { allow: [] }, ...depth,
+  })
+}
+
+async function runSubagent(
+  launch: ReturnType<typeof subagentLauncher>,
   prompt: string,
   label: string,
   signal: AbortSignal,
 ): Promise<{ output: string; latencySeconds: number; error?: string }> {
-  const provider = ctx.subagents.getProvider(config.provider)
-  if (!provider) throw new Error(`ForkProbe subagent provider "${config.provider}" is not available`)
-  if (!provider.capabilities.toolFilter) {
-    throw new Error(`ForkProbe subagent provider "${config.provider}" must support tool filtering`)
-  }
   const startedAt = performance.now()
-  let run: SubagentRun | undefined
+  let run: Awaited<ReturnType<typeof launch>> | undefined
+  const abort = () => { void run?.dispose().catch(() => undefined) }
   try {
-    run = await ctx.subagents.start(config.provider, {
-      label,
-      prompt: [{ type: 'text', text: prompt }],
-      parent,
-      signal,
-      toolFilter: { allow: [] },
-      ...(provider.capabilities.depthLimit ? { maxDepth: config.maxDepth } : {}),
-    })
+    signal.throwIfAborted()
+    run = await launch(prompt, label, signal)
+    signal.addEventListener('abort', abort, { once: true })
+    signal.throwIfAborted()
     const result = await run.result
     const output = textFromBlocks(result.output)
     const error = result.stopReason === 'completed'
@@ -200,6 +255,7 @@ async function startSubagent(
       error: error instanceof Error ? error.message : String(error),
     }
   } finally {
+    signal.removeEventListener('abort', abort)
     if (run) await run.dispose().catch(() => undefined)
   }
 }
@@ -294,7 +350,7 @@ function renderResponse(_args: unknown, value: ToolResponse): ContentBlock[] {
   return [{ type: 'text', text: lines.join('\n') }]
 }
 
-export function apply(ctx: Context, config: Config): void {
+function registerCompareTool(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: 'forkprobe_compare',
     description: 'After the user explicitly confirms a shortlist, run 2-5 text Skill candidates through native DeepSeek Harness subagents in parallel, open a local ForkProbe comparison report, and continue only from the user-selected winner. Never call this before showing the shortlist and receiving confirmation.',
@@ -326,6 +382,7 @@ export function apply(ctx: Context, config: Config): void {
         throw new Error(`Provide 1-${config.maxCandidates} confirmed Skill references; baseline is added automatically`)
       }
 
+      const launch = subagentLauncher(ctx, config, parent)
       const workspace = workspacePath(parent)
       const runId = randomUUID().slice(0, 8)
       const workDir = resolve(workspace, '.forkprobe-dsh', runId)
@@ -356,10 +413,8 @@ export function apply(ctx: Context, config: Config): void {
 
         const candidateStart = performance.now()
         const results = await Promise.all(skills.map(async skill => {
-          const run = await startSubagent(
-            ctx,
-            config,
-            parent,
+          const run = await runSubagent(
+            launch,
             candidatePrompt(args.task, skill),
             `ForkProbe: ${skill.name}`,
             exec.signal,
@@ -376,10 +431,8 @@ export function apply(ctx: Context, config: Config): void {
 
         let judge: Record<string, unknown> = { enabled: false }
         if (args.judge !== false) {
-          const judgeRun = await startSubagent(
-            ctx,
-            config,
-            parent,
+          const judgeRun = await runSubagent(
+            launch,
             judgePrompt(args.task, results, args.judge_rubric),
             'ForkProbe AI judge',
             exec.signal,
@@ -442,6 +495,23 @@ export function apply(ctx: Context, config: Config): void {
       }
     },
   }))
+}
+
+export function apply(ctx: Context, config: Config): void {
+  if (typeof (ctx.subagents as unknown as ManagedSubagents).startActivation === 'function') {
+    ctx.inject(['agentPresets'], async (presetCtx) => {
+      const presets: AgentPresets = presetCtx.get('agentPresets')
+      await presetCtx.effect(() => presets.register({
+        id: CANDIDATE_PRESET,
+        name: 'ForkProbe text candidate',
+        description: 'Text-only execution without tools for ForkProbe candidates and judges.',
+        plugins: [{ name: new URL('./candidate-tools.js', import.meta.url).href }],
+      }), 'forkprobe.candidate-preset')
+      registerCompareTool(presetCtx, config)
+    })
+  } else {
+    registerCompareTool(ctx, config)
+  }
 
   ctx.tools.register(defineTool({
     name: 'forkprobe_resume',
@@ -499,5 +569,6 @@ export const __testing = {
   resolveWorkspaceFile,
   findLatestVerdictLog,
   textFromBlocks,
+  subagentLauncher,
   toolNames: TOOL_NAMES,
 }

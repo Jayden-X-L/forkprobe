@@ -9,6 +9,7 @@ export const name = 'forkprobe-dsh';
 export const inject = ['tools', 'subagents'];
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const TOOL_NAMES = ['forkprobe_compare', 'forkprobe_resume'];
+const CANDIDATE_PRESET = 'forkprobe-text-candidate';
 export const Config = z.object({
     provider: z.string().default('spawn'),
     pythonExecutable: z.string().default('python3'),
@@ -76,6 +77,7 @@ function judgePrompt(task, results, rubric) {
     ].filter(Boolean).join('\n');
 }
 async function runProcess(command, args, cwd, signal) {
+    signal.throwIfAborted();
     return new Promise((resolvePromise, reject) => {
         const child = spawn(command, args, {
             cwd,
@@ -106,24 +108,46 @@ async function runProcess(command, args, cwd, signal) {
         });
     });
 }
-async function startSubagent(ctx, config, parent, prompt, label, signal) {
-    const provider = ctx.subagents.getProvider(config.provider);
+function subagentLauncher(ctx, config, parent) {
+    const subagents = ctx.subagents;
+    const provider = subagents.getProvider(config.provider);
     if (!provider)
         throw new Error(`ForkProbe subagent provider "${config.provider}" is not available`);
-    if (!provider.capabilities.toolFilter) {
+    const depth = provider.capabilities.depthLimit ? { maxDepth: config.maxDepth } : {};
+    const managed = subagents;
+    const startActivation = managed.startActivation?.bind(managed);
+    if (startActivation) {
+        if (!('agentPreset' in provider.capabilities) || provider.capabilities.agentPreset !== true || provider.inheritsParentContext) {
+            throw new Error(`ForkProbe subagent provider "${config.provider}" must support independent Agent Presets`);
+        }
+        if (!ctx.get('agentPresets')) {
+            throw new Error('ForkProbe native text comparison requires the Agent Presets service on this DSH version. Use the web profile or the headless Skill workflow.');
+        }
+        return (prompt, label, signal) => {
+            const request = { parent, prompt: [{ type: 'text', text: prompt }], agentPreset: CANDIDATE_PRESET, ...depth };
+            const options = { provider: config.provider, label, signal, delivery: 'caller' };
+            // DSH 0.2.2-rc.2 flattened the request alongside the waitForTreeWork change.
+            return startActivation(typeof managed.waitForTreeWork === 'function'
+                ? { ...options, ...request }
+                : { ...options, request });
+        };
+    }
+    if (typeof subagents.start !== 'function' || !provider.capabilities.toolFilter) {
         throw new Error(`ForkProbe subagent provider "${config.provider}" must support tool filtering`);
     }
+    return (prompt, label, signal) => subagents.start(config.provider, {
+        parent, prompt: [{ type: 'text', text: prompt }], label, signal, toolFilter: { allow: [] }, ...depth,
+    });
+}
+async function runSubagent(launch, prompt, label, signal) {
     const startedAt = performance.now();
     let run;
+    const abort = () => { void run?.dispose().catch(() => undefined); };
     try {
-        run = await ctx.subagents.start(config.provider, {
-            label,
-            prompt: [{ type: 'text', text: prompt }],
-            parent,
-            signal,
-            toolFilter: { allow: [] },
-            ...(provider.capabilities.depthLimit ? { maxDepth: config.maxDepth } : {}),
-        });
+        signal.throwIfAborted();
+        run = await launch(prompt, label, signal);
+        signal.addEventListener('abort', abort, { once: true });
+        signal.throwIfAborted();
         const result = await run.result;
         const output = textFromBlocks(result.output);
         const error = result.stopReason === 'completed'
@@ -139,6 +163,7 @@ async function startSubagent(ctx, config, parent, prompt, label, signal) {
         };
     }
     finally {
+        signal.removeEventListener('abort', abort);
         if (run)
             await run.dispose().catch(() => undefined);
     }
@@ -230,7 +255,7 @@ function renderResponse(_args, value) {
         lines.push(`Selected output:\n${value.selectedOutput}`);
     return [{ type: 'text', text: lines.join('\n') }];
 }
-export function apply(ctx, config) {
+function registerCompareTool(ctx, config) {
     ctx.tools.register(defineTool({
         name: 'forkprobe_compare',
         description: 'After the user explicitly confirms a shortlist, run 2-5 text Skill candidates through native DeepSeek Harness subagents in parallel, open a local ForkProbe comparison report, and continue only from the user-selected winner. Never call this before showing the shortlist and receiving confirmation.',
@@ -262,6 +287,7 @@ export function apply(ctx, config) {
             if (args.skills.length < 1 || args.skills.length > config.maxCandidates) {
                 throw new Error(`Provide 1-${config.maxCandidates} confirmed Skill references; baseline is added automatically`);
             }
+            const launch = subagentLauncher(ctx, config, parent);
             const workspace = workspacePath(parent);
             const runId = randomUUID().slice(0, 8);
             const workDir = resolve(workspace, '.forkprobe-dsh', runId);
@@ -286,7 +312,7 @@ export function apply(ctx, config) {
                 }
                 const candidateStart = performance.now();
                 const results = await Promise.all(skills.map(async (skill) => {
-                    const run = await startSubagent(ctx, config, parent, candidatePrompt(args.task, skill), `ForkProbe: ${skill.name}`, exec.signal);
+                    const run = await runSubagent(launch, candidatePrompt(args.task, skill), `ForkProbe: ${skill.name}`, exec.signal);
                     return {
                         ...skill,
                         output: run.output,
@@ -298,7 +324,7 @@ export function apply(ctx, config) {
                 }));
                 let judge = { enabled: false };
                 if (args.judge !== false) {
-                    const judgeRun = await startSubagent(ctx, config, parent, judgePrompt(args.task, results, args.judge_rubric), 'ForkProbe AI judge', exec.signal);
+                    const judgeRun = await runSubagent(launch, judgePrompt(args.task, results, args.judge_rubric), 'ForkProbe AI judge', exec.signal);
                     judge = {
                         enabled: true,
                         output: judgeRun.output,
@@ -356,6 +382,23 @@ export function apply(ctx, config) {
             }
         },
     }));
+}
+export function apply(ctx, config) {
+    if (typeof ctx.subagents.startActivation === 'function') {
+        ctx.inject(['agentPresets'], async (presetCtx) => {
+            const presets = presetCtx.get('agentPresets');
+            await presetCtx.effect(() => presets.register({
+                id: CANDIDATE_PRESET,
+                name: 'ForkProbe text candidate',
+                description: 'Text-only execution without tools for ForkProbe candidates and judges.',
+                plugins: [{ name: new URL('./candidate-tools.js', import.meta.url).href }],
+            }), 'forkprobe.candidate-preset');
+            registerCompareTool(presetCtx, config);
+        });
+    }
+    else {
+        registerCompareTool(ctx, config);
+    }
     ctx.tools.register(defineTool({
         name: 'forkprobe_resume',
         description: 'Read the latest submitted ForkProbe Report verdict in this workspace and return the user-selected Skill output so the DSH Agent can continue the original task.',
@@ -413,5 +456,6 @@ export const __testing = {
     resolveWorkspaceFile,
     findLatestVerdictLog,
     textFromBlocks,
+    subagentLauncher,
     toolNames: TOOL_NAMES,
 };

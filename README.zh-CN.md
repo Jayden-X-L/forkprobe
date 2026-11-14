@@ -315,11 +315,7 @@ cp -r forkprobe ~/.agents/skills/
 dsh plugin --profile web add "github:Jayden-X-L/forkprobe"
 ```
 
-需要在 headless profile 使用时再安装一次：
-
-```bash
-dsh plugin --profile headless add "github:Jayden-X-L/forkprobe"
-```
+原生文本插件已验证 DSH `0.2.2-rc.3`、`0.2.2-rc.1` 和 `0.1.0-rc.6`。在 DSH `0.2.2` 上用 Web profile 运行原生插件，无界面任务走下方的 Python runner。[版本与环境要求](./dsh-plugin/README.md#verified-compatibility)
 
 重启对应 profile 后，对 DSH 说：
 

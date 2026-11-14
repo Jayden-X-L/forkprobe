@@ -34,6 +34,52 @@ test('output paths cannot escape the DSH workspace', () => {
   assert.throws(() => __testing.resolveWorkspaceFile('/tmp/work', '../outside.html', 'x'), /must stay inside/)
 })
 
+test('legacy DSH launch explicitly blocks every tool', async () => {
+  const signal = new AbortController().signal
+  const parent = {}
+  const result = {}
+  const ctx = { subagents: {
+    getProvider: () => ({ capabilities: { toolFilter: true, depthLimit: true } }),
+    async start(provider, request) {
+      assert.equal(provider, 'spawn')
+      assert.deepEqual(request, {
+        parent, prompt: [{ type: 'text', text: 'task' }], label: 'candidate', signal,
+        toolFilter: { allow: [] }, maxDepth: 3,
+      })
+      return result
+    },
+  } }
+  const launch = __testing.subagentLauncher(ctx, { provider: 'spawn', maxDepth: 3 }, parent)
+  assert.equal(await launch('task', 'candidate', signal), result)
+})
+
+for (const flatRequest of [false, true]) {
+  test(`managed DSH launch selects the isolated preset (${flatRequest ? 'flat' : 'nested'} request)`, async () => {
+    const signal = new AbortController().signal
+    const parent = {}
+    const ctx = {
+      get: service => service === 'agentPresets' ? {} : undefined,
+      subagents: {
+        getProvider: () => ({ capabilities: { agentPreset: true, depthLimit: true } }),
+        ...(flatRequest ? { waitForTreeWork() {} } : {}),
+        async startActivation(activation) {
+          const request = {
+            parent, prompt: [{ type: 'text', text: 'task' }], maxDepth: 3,
+            agentPreset: 'forkprobe-text-candidate',
+          }
+          assert.deepEqual(activation, {
+            provider: 'spawn', signal, label: 'candidate', delivery: 'caller',
+            ...(flatRequest ? request : { request }),
+          })
+        },
+      },
+    }
+    const launch = __testing.subagentLauncher(ctx, { provider: 'spawn', maxDepth: 3 }, parent)
+    await launch('task', 'candidate', signal)
+    assert.throws(() => __testing.subagentLauncher({ ...ctx, get: () => undefined }, { provider: 'spawn' }, parent), /requires the Agent Presets service/)
+  })
+}
+
 test('resume finds the newest submitted verdict without latest.json', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'forkprobe-dsh-test-'))
   try {

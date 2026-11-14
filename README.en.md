@@ -319,11 +319,7 @@ Install ForkProbe directly into the DSH `web` profile:
 dsh plugin --profile web add "github:Jayden-X-L/forkprobe"
 ```
 
-Install it once more when the headless profile also needs the plugin:
-
-```bash
-dsh plugin --profile headless add "github:Jayden-X-L/forkprobe"
-```
+The native text plugin has been verified with DSH `0.2.2-rc.3`, `0.2.2-rc.1`, and `0.1.0-rc.6`. On DSH `0.2.2`, use the Web profile for the native plugin and the Python runners below for headless work. [Verified versions and requirements](./dsh-plugin/README.md#verified-compatibility)
 
 Restart the selected profile, then ask DSH:
 

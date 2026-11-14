@@ -20,19 +20,19 @@ anonymous telemetry consent.
 dsh plugin --profile web add "github:Jayden-X-L/forkprobe"
 ```
 
-Install the same package for headless use when needed:
+Restart the Web profile after installation. Run `dsh --version` to check your Harness version. ForkProbe also needs Python 3 and Jinja2.
 
-```bash
-dsh plugin --profile headless add "github:Jayden-X-L/forkprobe"
-```
+### Verified compatibility
 
-Restart the selected DSH profile after installation. Requirements: DeepSeek
-Harness `0.1.0-rc.6` or newer, Node.js `22.19+`, Python 3, and Jinja2.
+| DeepSeek Harness | Native text plugin | Python runner via `headless` |
+|---|---|---|
+| `0.2.2-rc.3` | Web, with a tool-free candidate preset | Verified |
+| `0.2.2-rc.1` | Web, with a tool-free candidate preset | Verified |
+| `0.1.0-rc.6` | Web and headless, with a tool filter | Verified |
 
-The packaged plugin passes the community
-[`dsh-plugin-verify`](https://github.com/qing3a/dsh-plugin-verify) checks:
-namespace entry shape, Cordis patch placement, the complete 7/7 DSH waterfall,
-and `tools/result` completion semantics.
+The compatibility checks use the released DSH CLI with a local model stub. They cover text candidates, the judge, Report rendering, selection and continuation, and the Python runner's headless call. Use Node.js `24.9+` for DSH `0.2.2` and `22.19+` for `0.1.0-rc.6`.
+
+On DSH `0.2.2`, use the [ForkProbe Python runners](../README.en.md#deepseek-harness-artifact-compatibility-path) with `--platform deepseek_harness` for headless text and file-producing tasks. The native text plugin uses the Agent Presets service in the Web profile. On `0.1.0-rc.6`, install the native tool into the headless profile with `dsh plugin --profile headless add "github:Jayden-X-L/forkprobe"` if needed.
 
 ## Minimal prompt
 
